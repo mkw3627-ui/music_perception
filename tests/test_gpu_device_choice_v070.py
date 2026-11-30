@@ -6,7 +6,8 @@ import sys
 from types import SimpleNamespace
 
 import numpy as np
-from music_perception.lyrics_backend import transcribe_singing_candidate
+import pytest
+from music_perception.lyrics_backend import CudaFallbackRequired, transcribe_singing_candidate
 from music_perception.lyrics_bridge import PersistentLyricsSession
 from music_perception.lyrics_device_capabilities import probe_cuda_isolated
 from music_perception.lyrics_device_probe import inspect_cuda
@@ -69,7 +70,13 @@ def test_unavailable_cuda_falls_back_with_visible_warning_once(tmp_path):
     assert calls==['cuda','cpu'], 'broken GPU must not retry on next lyric segment'
 
 
-def test_cuda_inference_failure_also_falls_back_and_is_cached(tmp_path):
+def test_cuda_inference_failure_asks_worker_to_restart_on_cpu(tmp_path):
+    """v0.9.26：解码阶段的 CUDA 失败必须换进程，不在同进程加载 CPU 权重。
+
+    Windows 不会因为丢掉模型对象就释放 CUDA 驱动上下文（实测 1808 MiB →
+    仍占 1024 MiB），同进程再加载 CPU 峰值 3620 MiB。所以 backend 抛
+    CudaFallbackRequired，由 worker 退出、宿主起新的 CPU-only 子进程。
+    """
     calls=[]
     cache={}
     class BrokenGPU:
@@ -78,12 +85,25 @@ def test_cuda_inference_failure_also_falls_back_and_is_cached(tmp_path):
     def make(name,**opts):
         calls.append(opts['device'])
         return BrokenGPU() if opts['device']=='cuda' else FakeModel()
-    for _ in range(2):
-        report=transcribe_singing_candidate(audio(),model_dir=tmp_path,
-            model_factory=make,device_policy='cuda',model_cache=cache)
-        assert report['device']=='cpu' and report['gpu_fallback']
-        assert '推理' in report['device_note']
-    assert calls==['cuda','cpu']
+
+    with pytest.raises(CudaFallbackRequired):
+        transcribe_singing_candidate(audio(), model_dir=tmp_path,
+                                     model_factory=make, device_policy='cuda',
+                                     model_cache=cache)
+
+    # 只建过 CUDA 模型：绝不能在这个进程里再分配 CPU 权重。
+    assert calls == ['cuda']
+    # 坏掉的 GPU 实例不得留进缓存。
+    assert cache == {}
+
+    # 宿主换到 CPU 子进程后会以 cpu 策略再调一次，这次应当成功并缓存。
+    report = transcribe_singing_candidate(audio(), model_dir=tmp_path,
+                                          model_factory=make, device_policy='cpu',
+                                          model_cache=cache)
+    assert report['device'] == 'cpu'
+    assert report['gpu_fallback'] is False
+    assert calls == ['cuda', 'cpu']
+    assert cache.get('device') == 'cpu'
 
 
 def test_gpu_capability_probe_read_only(tmp_path):

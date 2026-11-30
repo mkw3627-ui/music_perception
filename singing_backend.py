@@ -39,13 +39,19 @@ def _open_model(model_name, model_dir, device_policy, cpu_threads, stage_hook=No
                     configure_private_cuda(private_cuda)
         from faster_whisper import WhisperModel
         if device_policy in {'cuda','auto'}:
+            cuda_obj=None
             try:
                 if stage_hook:
                     stage_hook('loading_cuda')
-                obj=WhisperModel(str(local),device='cuda',compute_type='float16',
+                cuda_obj=WhisperModel(str(local),device='cuda',compute_type='float16',
                                  num_workers=1,local_files_only=True)
-                return obj,'cuda'
+                return cuda_obj,'cuda'
             except (RuntimeError,OSError,ImportError,ValueError):
+                # Free any partially-created CUDA instance before the CPU
+                # weights are allocated (same hazard as lyrics_backend).
+                cuda_obj=None
+                from .lyrics_backend import free_model_memory
+                free_model_memory(stage_hook=stage_hook)
                 if device_policy=='cuda':
                     raise RuntimeError('专业歌词模型 CUDA 初始化失败；未悄悄宣称 GPU 已运行')
         if stage_hook:
@@ -61,9 +67,25 @@ def _open_model(model_name, model_dir, device_policy, cpu_threads, stage_hook=No
     if stage_hook:
         stage_hook('loading_'+device)
     # Official transformer backend API; model path is local, not an HF repo ID.
-    kwargs={'dtype':torch.float16 if use_gpu else torch.float32,
+    # CPU precision: bf16 halves the resident weights versus float32 and was
+    # quality-checked before being made the CPU default — same 0.6B model, real
+    # recordings, max character difference 5.26% / mean 1.32% (threshold 10%),
+    # see _probe\compare_qwen_precision.py and _report_bf16_quality.md.
+    # float32 remains available via `cpu_dtype='float32'` for A/B comparison.
+    cpu_dtype=globals().get('_CPU_DTYPE_OVERRIDE') or 'bfloat16'
+    if use_gpu:
+        dtype=torch.float16
+    elif cpu_dtype=='float32':
+        dtype=torch.float32
+    else:
+        dtype=getattr(torch,'bfloat16',torch.float32)
+    kwargs={'dtype':dtype,
             'device_map':'cuda:0' if use_gpu else 'cpu',
-            'max_inference_batch_size':1,'max_new_tokens':384,'local_files_only':True}
+            'max_inference_batch_size':1,'max_new_tokens':384,'local_files_only':True,
+            # Stream weights into place instead of materialising the whole
+            # checkpoint and a full copy first. Keeps peak allocation down
+            # without changing any trained value.
+            'low_cpu_mem_usage':True}
     if placement=='gpu_ram_weights':
         if not use_gpu or not 1536<=gpu_budget_mib<=32768 or not 4096<=cpu_budget_mib<=131072:
             raise RuntimeError('无法安全规划 GPU + 系统RAM权重分层')

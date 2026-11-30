@@ -23,6 +23,48 @@ class AnalysisWorkerCancelled(AnalysisWorkerError):
     """Plugin stopped or changed sessions; this isn't an audio failure."""
 
 
+class AnalysisWorkerMemoryPressure(AnalysisWorkerError):
+    """System commit headroom too low to spawn another native math worker."""
+
+
+def commit_headroom_mib() -> int | None:
+    """Available commit headroom (pagefile-backed virtual memory), in MiB.
+
+    The reported few-MiB allocation failures are almost never physical RAM
+    exhaustion but the whole machine's *commit limit* being reached (the host
+    pagefile was fixed at 4 GB while committed bytes grew to 37+ GB).
+    ``GlobalMemoryStatusEx``'s ``ullAvailPageFile`` is exactly that headroom,
+    so it is the right number to read before spawning another native math
+    worker. Returns ``None`` when the probe is unavailable — never guess safe.
+    """
+    if sys.platform != 'win32':
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class MEMORYSTATUSEX(ctypes.Structure):
+            _fields_ = [
+                ('dwLength', wintypes.DWORD),
+                ('dwMemoryLoad', wintypes.DWORD),
+                ('ullTotalPhys', ctypes.c_ulonglong),
+                ('ullAvailPhys', ctypes.c_ulonglong),
+                ('ullTotalPageFile', ctypes.c_ulonglong),
+                ('ullAvailPageFile', ctypes.c_ulonglong),
+                ('ullTotalVirtual', ctypes.c_ulonglong),
+                ('ullAvailVirtual', ctypes.c_ulonglong),
+                ('ullAvailExtendedVirtual', ctypes.c_ulonglong),
+            ]
+
+        info = MEMORYSTATUSEX()
+        info.dwLength = ctypes.sizeof(info)
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(info)):
+            return None
+        return int(info.ullAvailPageFile // 1048576)
+    except (OSError, ValueError, AttributeError, TypeError):
+        return None
+
+
 def _append_diagnostic(path: str | Path | None, detail: str) -> None:
     """Best-effort local-only log. A locked log must not break audio capture."""
     if path is None:
@@ -59,6 +101,7 @@ def analyze_pcm_isolated(samples, *, python_exe: str, vendor: str | Path,
                          on_process: Callable[[subprocess.Popen | None], None] | None = None,
                          timeout: int = 120,
                          is_cancelled: Callable[[], bool] | None = None,
+                         min_headroom_mib: int | None = None,
                          diagnostic_file: str | Path | None = None) -> dict:
     import numpy as np
     audio = np.asarray(samples, dtype='<f4').reshape(-1)
@@ -77,10 +120,23 @@ def analyze_pcm_isolated(samples, *, python_exe: str, vendor: str | Path,
         env.pop(key, None)
     env['PYTHONUTF8'] = '1'
     env['PYTHONIOENCODING'] = 'utf-8'  # -I ignores it; worker uses explicit bytes
+    # Each numpy/OpenBLAS/numba thread reserves its own scratch buffers; in a
+    # short-lived DSP subprocess this multiplies commit memory with no speed
+    # benefit. Set BEFORE the worker imports numpy so the limit binds on import.
+    for key in ('OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS',
+                'NUMBA_NUM_THREADS'):
+        env[key] = '1'
     if Path(python_exe).name.lower().startswith(('projectneko', 'neko_server')):
         raise AnalysisWorkerError('禁止用 N.E.K.O 宿主程序运行音乐分析')
     if is_cancelled is not None and is_cancelled():
         raise AnalysisWorkerCancelled('音乐监听已停止，取消未开始的分析')
+    if min_headroom_mib is not None:
+        headroom = commit_headroom_mib()
+        if headroom is not None and headroom < int(min_headroom_mib):
+            detail = (f'系统提交内存余量不足（{headroom} MiB < {min_headroom_mib} MiB），'
+                      f'本次跳过音乐分析以保护其他程序')
+            _append_diagnostic(diagnostic_file, detail)
+            raise AnalysisWorkerMemoryPressure(detail)
     argv = [str(python_exe), '-I', '-S', str(worker_script), str(vendor),
             json.dumps(options, ensure_ascii=False, separators=(',', ':'))]
     child = None

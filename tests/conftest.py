@@ -116,6 +116,43 @@ def plugin_fixture(tmp_path):
     yield from make_plugin_fixture(tmp_path)
 
 
+
+# 热切换 / 模型预热类测试不应当依赖这台机器**当时**的真实提交内存余量。
+#
+# 0.9.26 引入的 A-2 预检（`commit_precheck`）会在余量不足时拒绝加载模型。这是
+# 正确的产品行为，但它让「切换流程」的单元测试变成了对运行中机器内存状况的
+# 断言：内存一紧，测试就红，而且红的原因和测试要验证的逻辑毫无关系。
+#
+# 审核要求（_review_0927_speed.md 3(c)）把范围限制成**白名单**，而不是对全部
+# 测试 autouse —— 否则以后新写的、本应验证预检拒绝行为的测试会被悄悄放行。
+#
+# 白名单的确定方法：把余量压到 100 MiB 跑全量测试，看哪些文件因此新增失败。
+# 结果就是下面这 4 个文件（都是「切换/预热必须成功」的用例）。
+# 专门验证预检拒绝行为的 test_v0926_a2_commit_precheck.py 不在白名单里，它会
+# 自己 monkeypatch；其它自己打桩的测试因为执行顺序在后，也会覆盖这里的值。
+_STABLE_HEADROOM_FILES = frozenset({
+    'test_v071_fast_private_hot_swap.py',
+    'test_v076_gate_and_model_prepare.py',
+    'test_v079_model_gate_progress.py',
+    'test_v086_model_manager_consent.py',
+})
+
+
+@pytest.fixture(autouse=True)
+def _stable_commit_headroom(monkeypatch, request):
+    """只在白名单文件里把提交余量固定为充足值。"""
+    if request.node.path.name not in _STABLE_HEADROOM_FILES:
+        return
+    try:
+        import music_perception
+    except ImportError:
+        return
+    if hasattr(music_perception, 'commit_headroom_mib'):
+        monkeypatch.setattr(music_perception, 'commit_headroom_mib',
+                            lambda: 65536)
+
+
+
 # 插件市场 CI（在 N.E.K.O 仓库里跑 check --release）已知不通过的旧测试。
 # 原因与本插件运行无关：CI 不装可选音频依赖（librosa 等）、依赖 Windows
 # 文件锁 / 回环设备行为、或按源码文本片段断言（代码整理后文本变了）。

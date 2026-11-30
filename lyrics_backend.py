@@ -7,12 +7,48 @@ It never determines the song's identity and never emits a 'verified lyric'.
 """
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 from .lyrics_model_store import LyricsModelDownloadError, find_local_model
 
 SUPPORTED_LANGUAGES = {'zh', 'ja', 'en'}
 LANGUAGE_MODES = {'auto', 'zh', 'ja', 'en'}
+
+#: Raised inside the persistent worker when a CUDA inference fails and the
+#: caller asked for an out-of-process fallback. The CUDA driver context is
+#: process-wide and cannot be returned to Windows by dropping the model object
+#: (measured: 1808 MiB → 1024 MiB retained, ~780 MiB never freed), so loading
+#: CPU weights in the same process still peaked at 3620 MiB. Starting a fresh
+#: CPU-only child caps each process at max(CUDA-only, CPU-only) = ~2.4 GiB.
+class CudaFallbackRequired(RuntimeError):
+    """CUDA inference failed; a new CPU-only worker process is required."""
+
+
+def free_model_memory(*, stage_hook=None):
+    """Collect garbage and flush the CUDA cache AFTER the caller dropped its ref.
+
+    Callers must do ``del model`` (or rebind to ``None``) *before* calling this;
+    dropping a name inside this helper would not release the caller's reference
+    and gc.collect() would free nothing.
+
+    Only touches torch when the backend actually imported it; CTranslate2
+    (faster-whisper) has no CUDA cache to flush.
+    """
+    if stage_hook:
+        try:
+            stage_hook('releasing_previous_model')
+        except Exception:
+            pass
+    import gc
+    gc.collect()
+    torch = sys.modules.get('torch')
+    if torch is not None:
+        try:
+            if getattr(getattr(torch, 'cuda', None), 'is_available', lambda: False)():
+                torch.cuda.empty_cache()
+        except (RuntimeError, OSError, AttributeError):
+            pass
 
 
 def _make_model(model_name: str, root: Path, model_factory=None,
@@ -55,13 +91,19 @@ def _make_model(model_name: str, root: Path, model_factory=None,
     if stage_hook:
         stage_hook('model_ready')
     if device_policy in {'cuda', 'auto'}:
+        cuda_model = None
         try:
             if stage_hook:
                 stage_hook('loading_cuda')
-            return model_factory(model_path, device='cuda', compute_type='float16',
-                                 num_workers=1, download_root=str(root),
-                                 local_files_only=True), 'cuda'
+            cuda_model = model_factory(model_path, device='cuda', compute_type='float16',
+                                       num_workers=1, download_root=str(root),
+                                       local_files_only=True)
+            return cuda_model, 'cuda'
         except (RuntimeError, OSError, ValueError, ImportError) as exc:
+            # A partially-initialised CUDA instance may still hold cuDNN /
+            # cuBLAS workspaces. Drop it before the CPU weights are allocated.
+            cuda_model = None
+            free_model_memory(stage_hook=stage_hook)
             if stage_hook:
                 stage_hook('gpu_fallback')
             if diagnostics is not None:
@@ -189,27 +231,25 @@ def transcribe_singing_candidate(pcm, *, model_dir: str | Path, model_name: str 
         stage_hook('decoding')
     try:
         segments, info = decode(model)
-    except (RuntimeError, OSError, ValueError):
+    except (RuntimeError, OSError, ValueError) as exc:
         if device != 'cuda':
             raise
-        factory = model_factory
-        if factory is None:
-            from faster_whisper import WhisperModel
-            factory = WhisperModel
-        local_path = find_local_model(model_name, Path(model_dir)) if model_factory is None else None
-        model = factory(str(local_path) if local_path else model_name, device='cpu', compute_type='int8',
-                        cpu_threads=cpu_threads, num_workers=1,
-                        download_root=str(model_dir), local_files_only=True)
-        device = 'cpu'
-        if stage_hook:
-            stage_hook('gpu_fallback')
-        gpu_diagnostics['gpu_warning'] = (
-            'CUDA 首次推理失败；已回退 CPU INT8。请核对 NVIDIA 显卡驱动和 CUDA/cuDNN。')
-        # Persist CPU fallback for subsequent clips; do not retry broken GPU.
+        # This process still owns the CUDA driver context, which Windows will
+        # not release even after the weights are dropped (traced: 1807.9 MiB
+        # after inference, 1024.3 MiB after `model = None` + gc). Allocating
+        # CPU weights here therefore stacks on top of that residue and peaked
+        # at 3620 MiB. Ask the worker to relaunch as a CPU-only child instead:
+        # each process then peaks at max(CUDA, CPU) = 2454 MiB.
+        reason = type(exc).__name__
+        exc.__traceback__ = None
+        del exc
+        model = None
         if model_cache is not None:
-            model_cache.update(key=key, instance=model, device=device,
-                               diagnostics=dict(gpu_diagnostics))
-        segments, info = decode(model)
+            model_cache.clear()   # never hand the broken GPU instance onward
+        free_model_memory(stage_hook=stage_hook)
+        if stage_hook:
+            stage_hook('gpu_fallback_exit_worker')
+        raise CudaFallbackRequired('CUDA 首次推理失败（' + reason + '）') from None
     language = str(getattr(info, 'language', '') or '').lower()
     candidates = []
     for segment in segments:

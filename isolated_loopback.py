@@ -182,6 +182,13 @@ class IsolatedWindowsLoopback:
         env = dict(os.environ)
         for key in ('PYTHONHOME', 'PYTHONPATH', 'PYTHONSTARTUP', 'PYTHONUSERBASE', 'VIRTUAL_ENV'):
             env.pop(key, None)
+        # 抓声音子进程会 import numpy/scipy（resample_poly 等）。每个
+        # OpenBLAS/OpenMP 线程都会预留自己的缓冲，32 核机器上一个抓声音
+        # 进程因此多占约 1.4 GB 提交内存。单线程即可满足实时重采样吞吐，
+        # 必须在子进程 import numpy 之前就设好。
+        for key in ('OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS',
+                    'MKL_NUM_THREADS', 'NUMBA_NUM_THREADS'):
+            env[key] = '1'
         try:
             with self.diagnostics.open('ab') as log:
                 proc = subprocess.Popen(

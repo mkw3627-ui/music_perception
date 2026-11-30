@@ -1,5 +1,10 @@
 """Auxiliary app-category classification through the N.E.K.O host LLM.
 
+The model is reached through the host's Plugin API first (usage
+``app_category`` in plugin.toml, bound to a slot on the Plugin API page, with
+usage recorded by the host); hosts without it fall back to the main app's
+summary/agent model config.
+
 Only the executable name is sent (never window titles, PCM or file contents).
 Calls run on a background thread; the scanner never blocks on the model.
 Results are cached per executable name, and failures are cooled down so a
@@ -22,6 +27,30 @@ _PROMPT = (
     '- other：其他（浏览器、游戏、通讯、系统等）\n'
     '进程名：{name}\n只输出一个单词：music、video 或 other。'
 )
+
+
+PLUGIN_API_USAGE = 'app_category'
+
+
+async def _plugin_api_completion(models, prompt: str, timeout: float) -> str | None:
+    """Ask through the host Plugin API; None when the host has none or the usage is unbound."""
+    if models is None or not hasattr(models, 'get_client'):
+        return None
+    try:
+        client = await asyncio.wait_for(models.get_client(), timeout=6.0)
+        response = await asyncio.wait_for(client.chat.completions.create(
+            model=PLUGIN_API_USAGE, max_completion_tokens=64,
+            messages=[{'role': 'user', 'content': prompt}]), timeout=timeout)
+        content = response.choices[0].message.content
+        return content if isinstance(content, str) else None
+    except Exception:  # noqa: BLE001 - unbound usage, gateway down, provider errors
+        return None
+    finally:
+        # Each classification runs on its own short-lived loop: release that loop's client.
+        try:
+            await asyncio.wait_for(models.aclose(), timeout=3.0)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 async def _host_completion(prompt: str, timeout: float) -> str | None:
@@ -72,13 +101,27 @@ def parse_category(text) -> str | None:
 class HostAppClassifier:
     """Cache + background worker. ``__call__`` never blocks on the model."""
 
-    def __init__(self, completion=None, clock=time.monotonic):
-        self._completion = completion or _host_completion
+    def __init__(self, completion=None, clock=time.monotonic, models=None):
+        """``models`` returns the host's ``ctx.models`` (or None); tried before the host config."""
+        self._completion = completion or self._default_completion
+        self._models = models
         self._clock = clock
         self._lock = threading.Lock()
         self._cache: dict[str, str] = {}
         self._cooldown: dict[str, float] = {}
         self._pending: set[str] = set()
+
+    async def _default_completion(self, prompt: str, timeout: float) -> str | None:
+        models = None
+        if self._models is not None:
+            try:
+                models = self._models()
+            except Exception:  # noqa: BLE001
+                models = None
+        text = await _plugin_api_completion(models, prompt, timeout)
+        if parse_category(text) is not None:
+            return text
+        return await _host_completion(prompt, timeout)
 
     def __call__(self, meta) -> str | None:
         name = str((meta or {}).get('name') or '').strip().casefold()

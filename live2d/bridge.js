@@ -16,7 +16,7 @@
   'use strict';
   var BASE = 'http://127.0.0.1:48765';
   var STATIC = '/static/live2d/';
-  var VERSION = 84;
+  var VERSION = 85;
   // 一执行就上报：用来区分「页面没加载脚本」和「加载了但模块被拦」。
   try {
     fetch(BASE + '/hello?v=' + VERSION + '&stage=boot', { cache: 'no-store' }).catch(function () {});
@@ -2204,7 +2204,13 @@
       .catch(function () { lipsFindPort(i + 1); });
   }
 
-  function lipsCueIndex(cues, t) {
+  // t 是否落在某个字（含字后 0.12 s 的收口）里
+  function lipsCueCovers(cues, t) {
+    var i = lipsCueIndex(cues, t);
+    if (i < 0) return false;
+    return t <= Number(cues[i][3]) + 0.12;
+  }
+    function lipsCueIndex(cues, t) {
     var lo = 0, hi = cues.length - 1, idx = -1;
     while (lo <= hi) {
       var mid = (lo + hi) >> 1;
@@ -3236,6 +3242,20 @@
         }
         if (open > 1) open = 1;
       }
+      // 歌词没盖住、可干声明明在唱（2026-12-01「ほしがふるよる」：唱歌的帧有 20% 没有歌词时间，
+      // 拖长音、和声、识别漏句都会这样）：按响度张嘴，口型沿用最近一个字。门比有歌词时高一档
+      // （0.18→0.30），分离残留的鼓点/混响尾巴不会让她跟着伴奏张嘴。
+      if (amp != null && open < 0.02 && !lipsCueCovers(lips.cues, t)) {
+        var gapLoud = smoothstep(0.18, 0.30, lips.loudF == null ? amp : lips.loudF);
+        if (gapLoud > 0) {
+          var gIdx = lipsCueIndex(lips.cues, t);
+          var gVis = gIdx >= 0 ? lipsVisemeAt(lips.cues, gIdx) : 'A';
+          var gA = LIPS_OPEN[gVis] == null ? 0.8 : LIPS_OPEN[gVis];
+          open = clamp(gA * (0.45 + 0.55 * amp) * gapLoud, 0, 1);
+          form = LIPS_FORM[gVis] == null ? 0 : LIPS_FORM[gVis];
+          lips.gapFill = (lips.gapFill || 0) + 1;
+        }
+      }
     } else if (hasEnv) {
       // 没歌词（日文/冷门翻唱常见）：跟着分离出的干声响度开合，至少是真在唱的地方张嘴。
       open = amp || 0;
@@ -3974,6 +3994,12 @@
     .then(function () {
       return load(STATIC + 'music_visemes.js?v=' + VERSION)
         .catch(function () { return load(BASE + '/music_visemes.js?v=' + VERSION); });
+    })
+    .then(function () {
+      // 活气层（耳朵/尾巴/全身微动/说话口型）：可选，加载失败不影响律动
+      return load(STATIC + 'neko_alive.js?v=' + VERSION)
+        .catch(function () { return load(BASE + '/neko_alive.js?v=' + VERSION); })
+        .catch(function () { });
     })
     .then(function () { start(); setInterval(ping, 5000); ping(); })
     .catch(function () {

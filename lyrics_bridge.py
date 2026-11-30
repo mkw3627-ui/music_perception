@@ -19,6 +19,16 @@ class LyricsModelDownloadError(LyricsWorkerError):
     pass
 
 
+class CudaFallbackRequired(LyricsWorkerError):
+    """The CUDA worker failed and exited; relaunch as a CPU-only child.
+
+    Windows keeps the CUDA driver context charged to the process even after the
+    model is dropped, so an in-process CPU reload peaked at 3620 MiB. A fresh
+    child caps the peak at the CPU-only figure (2454 MiB for Whisper small).
+    """
+    pass
+
+
 def recognize_pcm_isolated(samples, *, python_exe, vendor, worker_script, model_dir,
                            model_name='base', on_process: Callable | None=None,
                            timeout=180) -> dict:
@@ -311,6 +321,13 @@ class PersistentLyricsSession:
             if response.get('error'):
                 if response.get('code') == 'model_download_failed':
                     raise LyricsModelDownloadError(str(response['error'])[:420])
+                if response.get('code') == 'cuda_fallback_restart_worker':
+                    # The child ran the CUDA backend, failed, and is exiting so
+                    # Windows reclaims the process-wide driver context. Close
+                    # this session (its process is already gone) and report a
+                    # distinct error so the host can relaunch on CPU.
+                    self.close()
+                    raise CudaFallbackRequired(str(response['error'])[:240])
                 raise LyricsWorkerError('歌词识别失败：' + str(response['error'])[:240])
             # A quiet clip can return success before loading Whisper. Do
             # not treat a live process or a no_singing_detected reply as a

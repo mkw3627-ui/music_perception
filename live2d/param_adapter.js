@@ -50,6 +50,12 @@
     mouthOpen:  { kind: 'uni', ids: ['ParamMouthOpenY', 'ParamMouthOpen'], group: 'LipSync',
                   names: /嘴.*(张开|開閉|开合)|口.*開閉|mouth\s*open/i, alt: ['ParamA'] },
     mouthForm:  { kind: 'bi', ids: ['ParamMouthForm'], names: /嘴.*变形|口.*変形|mouth\s*form/i },
+    // 元音口型（VTube Studio / 面捕模型常见；没有就只用开合 + 嘴形）
+    vowelA:     { kind: 'uni', ids: ['ParamA'], names: /^(口\s*)?(あ|啊|vowel\s*a)$/i },
+    vowelI:     { kind: 'uni', ids: ['ParamI'], names: /^(口\s*)?(い|衣|vowel\s*i)$/i },
+    vowelU:     { kind: 'uni', ids: ['ParamU'], names: /^(口\s*)?(う|乌|vowel\s*u)$/i },
+    vowelE:     { kind: 'uni', ids: ['ParamE'], names: /^(口\s*)?(え|诶|vowel\s*e)$/i },
+    vowelO:     { kind: 'uni', ids: ['ParamO'], names: /^(口\s*)?(お|哦|vowel\s*o)$/i },
     cheek:      { kind: 'uni', ids: ['ParamCheek'], names: /^(脸红|臉紅|照れ|赤面|blush)|脸颊.*泛红|頬/i,
                   exclude: /呼吸|鼓|puff/i },
     hairFront:  { kind: 'bi', ids: ['ParamHairFront'], names: /前发.*(摇|摆)|hair\s*front/i },
@@ -216,7 +222,7 @@
 
     var p = {
       core: core, name: info.name || '', infoKey: infoKey(info), count: count,
-      map: map, via: via, missing: missing, expressions: exps, calibrated: false,
+      map: map, via: via, missing: missing, expressions: exps, calibrated: false, names: names, rig: null,
       has: function (ch) { return !!map[ch]; }
     };
     applyCalibration(p);
@@ -404,6 +410,156 @@
   /** 绝对写，v 用「参考模型单位」。 */
   function setRef(core, ch, v) { return set(core, ch, v / refHalf(ch)); }
 
+  /**
+   * 参考单位增量 → { id, idx, lo, hi, d }（d 为模型原值增量），不写。
+   * 校准过的通道走实测增益 / 替身参数（白毛宝宝的头 → 真正干活的参数）。
+   * 叠加类动作要自己记「上一帧写了多少」时用它。
+   */
+  function refDelta(core, ch, dvRef) {
+    var p = profile(core);
+    if (p) refreshCal(p);
+    var m = p && p.map[ch];
+    if (!m || !isFinite(dvRef)) return null;
+    var d;
+    try {
+      if (m.calStd && p.cal) {
+        var r = calibrator().resolveDelta(p.cal, m.calStd, dvRef / refHalf(ch) * calHalf(m));
+        if (!r) return null;
+        d = r[1];
+      } else {
+        d = toRawDelta(m, dvRef / refHalf(ch));
+      }
+    } catch (e) { return null; }
+    return { id: m.id, idx: m.idx, lo: m.lo, hi: m.hi, d: d };
+  }
+
+  // ---- 附属件：耳朵 / 尾巴（从 physics3.json 认）----
+  // 画师给物理组和输出参数起的名字五花八门：「耳朵(2)」「猫儿左物理」「右耳の揺れ（目連動）」
+  // 「migime」（一个组里眼睛和耳朵混着输出）……所以按「组名 + 每个输出的显示名」一起判：
+  //   · 输出名自己像耳朵/尾巴 → 要；
+  //   · 输出名明显是别的部位（眼 / 心 / 发 …）→ 不要；
+  //   · 输出名看不出（「零段」「[0]色」）→ 跟组名走。
+  // 马尾 / 耳环 / 耳机 / 掏耳勺这类会被名字误命中的，在组和输出两级都排除。
+  // 只认物理输出：这些参数每帧都由物理重算，叠上去的量不会一帧帧累积。
+  var RIG_PARTS = {
+    tail: { re: /尾|tail|しっぽ|尻尾|シッポ/i,
+            not: /马尾|馬尾|ポニー|pony|发|髪|hair/i },
+    ear:  { re: /耳|ear(?!ring|phone)|みみ|ミミ|mimi/i,
+            not: /耳环|耳環|耳坠|耳墜|耳饰|耳飾|耳机|耳機|耳勺|イヤリング|イヤホン|ピアス|earring|earphone|headphone/i }
+  };
+  var OTHER_PART = /眼|目|eye|心|脸|臉|顔|嘴|口|mouth|发|髪|hair|眉|brow|手|hand|腕|arm|裙|skirt/i;
+  // 组名是别的物件（蝴蝶结上的小狗耳朵、爱心里的折耳开关）：输出名再像耳朵也不是她的耳朵
+  var OTHER_OBJECT = /蝴蝶结|蝴蝶結|リボン|ribbon|bow|玩偶|娃娃|人形|doll|爱心|愛心|ハート|heart|饰|飾|帽|hat/i;
+
+  function sideOf(s) {
+    if (!s) return '';
+    // 末尾单独的 l / r 是画师标的镜像（「立起兽耳左1 r」= 右边那只），优先于名字里的左右
+    if (/\s+r$/i.test(s)) return 'R';
+    if (/\s+l$/i.test(s)) return 'L';
+    if (/左|left/i.test(s)) return 'L';
+    if (/右|right/i.test(s)) return 'R';
+    if (/(^|[^A-Za-z])L\d*$|_L\d*$|\dL$|\s+l$/.test(s)) return 'L';
+    if (/(^|[^A-Za-z])R\d*$|_R\d*$|\dR$|\s+r$/.test(s)) return 'R';
+    return '';
+  }
+
+  /**
+   * 纯解析（不碰 coreModel，离线也能跑）。names: { 参数ID: 显示名 }。
+   * 返回 { tail: [...], ear: [...], groups, inputs }，每个输出：
+   *   { id, part, seg(链上第几段), w(0.35..1，越靠末端越大), side('L'|'R'|''), group }
+   */
+  function parseRig(physJson, names) {
+    names = names || {};
+    var out = { tail: [], ear: [], groups: { tail: [], ear: [] }, inputs: { tail: [], ear: [] } };
+    if (!physJson || !physJson.PhysicsSettings) return out;
+    var dict = {};
+    ((physJson.Meta && physJson.Meta.PhysicsDictionary) || []).forEach(function (d) { dict[d.Id] = String(d.Name || ''); });
+    var seen = {}, earGroupNo = 0, pairedNames = {};
+    physJson.PhysicsSettings.forEach(function (s) { pairedNames[dict[s.Id] || ''] = 1; });
+    physJson.PhysicsSettings.forEach(function (s) {
+      var gname = dict[s.Id] || String(s.Id || '');
+      Object.keys(RIG_PARTS).forEach(function (part) {
+        var P = RIG_PARTS[part];
+        var groupHit = P.re.test(gname) && !P.not.test(gname);
+        var picked = [];
+        (s.Output || []).forEach(function (o, i) {
+          var id = o.Destination && o.Destination.Id;
+          if (!id || seen[id]) return;
+          var n = names[id] || '';
+          var ok;
+          if (n && P.not.test(n)) ok = false;
+          else if (OTHER_OBJECT.test(gname) && !P.re.test(gname)) ok = false;
+          else if (n && P.re.test(n)) ok = true;
+          else if (n && OTHER_PART.test(n)) ok = false;
+          else ok = groupHit;
+          if (!ok) return;
+          picked.push({ id: id, part: part, seg: num(o.VertexIndex, i + 1),
+                        side: sideOf(n) || sideOf(id) || sideOf(gname), group: gname });
+        });
+        if (!picked.length) return;
+        var maxSeg = Math.max.apply(null, picked.map(function (x) { return x.seg; })) || 1;
+        // 边认不出时：
+        //  · 组里有同名带边的兄弟（「折耳1」旁边有「折耳1R」）→ 取另一边；
+        //  · 整组一个边都没有、且有多段（「耳朵」「耳朵(2)」成对建）→ 先右后左按组交替；
+        //  · 只有一个输出（「耳朵Z」整体转动）→ 留空 = 两只耳朵共用。
+        var fallbackSide = '';
+        if (part === 'ear') {
+          var stem = function (x) { return (names[x.id] || x.id).replace(/\s*[LRlr]$|[LRlr](?=\d*$)/, ''); };
+          picked.forEach(function (x) {
+            if (x.side) return;
+            var twin = picked.filter(function (y) { return y !== x && y.side && stem(y) === stem(x); })[0];
+            if (twin) x.side = twin.side === 'L' ? 'R' : 'L';
+          });
+          // 只在「成对建组」时交替：组名带 (2)，或者存在同名 + (2) 的兄弟组
+          var base = gname.replace(/\s*\(\d+\)$/, '');
+          var paired = base !== gname || pairedNames[base + '(2)'];
+          if (paired && picked.every(function (x) { return !x.side; })) fallbackSide = base !== gname ? 'L' : 'R';
+          earGroupNo++;
+        }
+        picked.forEach(function (x) {
+          x.w = 0.35 + 0.65 * (x.seg / maxSeg);
+          if (!x.side) x.side = fallbackSide;
+          seen[x.id] = 1;
+          out[part].push(x);
+        });
+        out.groups[part].push(gname);
+        (s.Input || []).forEach(function (inp) {
+          var sid = inp.Source && inp.Source.Id;
+          if (sid && out.inputs[part].indexOf(sid) < 0) out.inputs[part].push(sid);
+        });
+      });
+    });
+    return out;
+  }
+
+  /** 宿主 / 活气层拿到 physics3.json 后调用：解析附属件并按当前模型补上下标和量程。 */
+  function attachPhysics(core, physJson, displayInfo) {
+    var p = profile(core);
+    if (!p) return null;
+    var names = p.names || {};
+    var dp = displayInfo && displayInfo.Parameters;
+    if (dp && dp.length) {
+      names = {};
+      for (var i = 0; i < dp.length; i++) if (dp[i] && dp[i].Id) names[dp[i].Id] = String(dp[i].Name || '').trim();
+    }
+    var rig = parseRig(physJson, names);
+    ['tail', 'ear'].forEach(function (part) {
+      rig[part] = rig[part].filter(function (x) {
+        var idx = exists(core, x.id, p.count);
+        var r = idx >= 0 ? rangeOf(core, idx) : null;
+        if (!r) return false;
+        x.idx = idx; x.lo = r.lo; x.hi = r.hi; x.def = r.def; x.half = (r.hi - r.lo) / 2;
+        return true;
+      });
+    });
+    rig.has = { tail: rig.tail.length > 0, ear: rig.ear.length > 0 };
+    p.rig = rig;
+    return rig;
+  }
+
+  /** 当前模型的附属件（没调过 attachPhysics 是 null；模型没有耳朵/尾巴就是空数组）。 */
+  function rigOf(core) { var p = profile(core); return (p && p.rig) || null; }
+
   /** 情绪 → 模型自带表情名（第一个名字匹配的），没有返回 null。 */
   function expressionFor(core, emotion) {
     var p = profile(core), re = EXPRESSION_HINTS[emotion];
@@ -431,13 +587,26 @@
       var m = p.map[ch];
       out.channels[ch] = m.id + '[' + m.lo + '..' + m.hi + ' d' + m.def + '](' + p.via[ch] + ')';
     });
+    if (p.rig) {
+      var side = function (s) { return p.rig.ear.filter(function (x) { return x.side === s; }).length; };
+      out.rig = {
+        tail: p.rig.tail.length + ' (' + p.rig.groups.tail.join('/') + ')',
+        ear: p.rig.ear.length + ' L' + side('L') + ' R' + side('R') + ' (' + p.rig.groups.ear.join('/') + ')',
+        tailInputs: p.rig.inputs.tail.join(','), earInputs: p.rig.inputs.ear.join(',')
+      };
+    }
     return out;
   }
 
   /** 宿主拿到 model3.json / cdi3.json 后调用，用名字补全映射。 */
   function attachInfo(core, info) {
+    // 名字表变了要重建通道映射，但已经解析好的附属件（耳朵/尾巴）留着——
+    // 宿主拿到 cdi3 的时机比活气层晚，重建会把 rig 丢掉
+    var old = cache && core ? cache.get(core) : null;
     if (cache && core) cache.delete(core);
-    return profile(core, info);
+    var p = profile(core, info);
+    if (p && old && old.rig && !p.rig) p.rig = old.rig;
+    return p;
   }
 
   return {
@@ -446,8 +615,9 @@
     set: set, add: add, get: get, reset: reset, addRef: addRef, setRef: setRef, refHalf: refHalf,
     toRaw: toRaw, toRawDelta: toRawDelta, toNorm: toNorm, rawOf: rawOf,
     expressionFor: expressionFor, describe: describe,
+    refDelta: refDelta, parseRig: parseRig, attachPhysics: attachPhysics, rigOf: rigOf,
     last: function () { return lastProfile; },
     calibrated: function (core) { var p = profile(core); if (p) refreshCal(p); return !!(p && p.calibrated); },
-    REV: 'a2'
+    REV: 'a3'
   };
 });

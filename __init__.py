@@ -8,6 +8,7 @@ import math
 import os
 import queue
 import secrets
+import subprocess
 import sys
 import threading
 import time
@@ -24,10 +25,25 @@ from plugin.sdk.plugin import (
     ui,
 )
 
-from .adaptive_resources import DEFAULT_RESERVE_MIB, PressureTracker, free_system_ram_mib, gpu_memory, select_model
+from .adaptive_resources import (
+    DEFAULT_RESERVE_MIB,
+    SONG_ANALYSIS_MIN_COMMIT_MIB,
+    PressureTracker,
+    analyze_song_isolated,
+    can_load_more,
+    free_system_ram_mib,
+    gpu_memory,
+    select_model,
+)
 from .adaptive_resources import DOMAINS as RESOURCE_DOMAINS
 from .adaptive_resources import TIERS as RESOURCE_TIERS
-from .analysis_bridge import AnalysisWorkerCancelled, AnalysisWorkerError, analyze_pcm_isolated
+from .analysis_bridge import (
+    AnalysisWorkerCancelled,
+    AnalysisWorkerError,
+    AnalysisWorkerMemoryPressure,
+    analyze_pcm_isolated,
+    commit_headroom_mib,
+)
 from .app_channels import (
     BROWSER_APPLICATIONS,
     CAPTURE_MODES,
@@ -215,6 +231,82 @@ GLANCE_VERDICT_FRAMES = 3
 GLANCE_FRAME_COST_S = 25.0
 GLANCE_TIMEOUT_CEILING_S = 240.0
 
+# Music-analysis subprocess backoff when the whole machine runs out of commit
+# memory. Each backoff cycle logs once (not per failed clip) and skips the
+# expensive native analyzer; the light spectrum path keeps working so the AI
+# still receives a valid observation.
+ANALYSIS_OOM_BACKOFF_STEPS = (30.0, 60.0, 120.0, 300.0)  # 指数退避，上限 5 分钟
+ANALYSIS_MIN_COMMIT_HEADROOM_MIB = 1024
+
+# A-4：歌词识别子进程生命周期。
+# 切换档位后旧进程保留这么久给在途片段用完，然后由定时器无条件收割；
+# 同一时刻最多 2 个歌词进程（当前 + 待命/待回收各占一个名额）。
+LYRICS_RETIRE_GRACE_SECONDS = 20.0
+LYRICS_MAX_LIVE_SESSIONS = 2
+
+# A-2：加载歌词/歌声模型前必须留出的提交内存余量。
+# 数值来自 2026-11-21 的实测（Whisper 各档 CPU INT8、Qwen 歌声档 CPU bf16，
+# 见 _report_mem_rootcause.md 与 A 包进度记录），单位 MiB，含推理期峰值。
+MODEL_COMMIT_ESTIMATE_MIB = {
+    'tiny': 950,
+    'base': 1250,
+    'small': 2500,
+    'large-v3-turbo': 3500,
+    # 专业歌声档（CPU；CUDA 档权重大部分在显存上，按 1/3 估）
+    'sing-whisper-small': 2500,
+    'sing-whisper-large-v3': 3500,
+    'sing-qwen-0.6b': 3400,
+    'sing-qwen-1.7b': 9500,
+}
+#: 除模型本身外还要留给宿主/系统的最低提交余量。
+MODEL_LOAD_SAFETY_MARGIN_MIB = 1024
+
+
+def commit_precheck(model_name: str | None, device: str = 'cpu') -> dict:
+    """判断当前提交内存是否够再加载一个模型。
+
+    返回 ``{'ok': bool, 'reason': str, 'headroom_mib': int|None,
+    'required_mib': int, 'estimate_mib': int}``。探针不可用时 ``ok`` 为 True
+    （不因无法测量而禁止用户使用），但会在 ``reason`` 里说明。
+    """
+    model_name = str(model_name or '')
+    estimate = int(MODEL_COMMIT_ESTIMATE_MIB.get(model_name, 2500))
+    if str(device) == 'cuda':
+        # 权重在显存上，进程侧只留运行时与激活；仍要留出一点提交。
+        estimate = max(1024, estimate // 3)
+    required = estimate + MODEL_LOAD_SAFETY_MARGIN_MIB
+    headroom = commit_headroom_mib()
+    if headroom is None:
+        return {'ok': True, 'reason': '无法读取提交内存余量，按可用继续', 'headroom_mib': None,
+                'required_mib': required, 'estimate_mib': estimate}
+    if headroom >= required:
+        return {'ok': True, 'reason': '', 'headroom_mib': headroom,
+                'required_mib': required, 'estimate_mib': estimate}
+    return {
+        'ok': False,
+        'reason': (f'系统提交内存余量不足：需要约 {required} MiB'
+                   f'（模型 {estimate} MiB + 安全余量 {MODEL_LOAD_SAFETY_MARGIN_MIB} MiB），'
+                   f'当前只有 {headroom} MiB。请关闭其他占用内存的程序，'
+                   f'或改用 GPU / 更小档位；旧模型继续工作。'),
+        'headroom_mib': headroom, 'required_mib': required,
+        'estimate_mib': estimate,
+    }
+
+
+def _is_oom_error(exc: BaseException) -> bool:
+    """识别「内存不足」类错误，用于退避而非每个片段刷一次 traceback。
+
+    分析子进程的 MemoryError / OpenBLAS / LLVM OOM 是整机提交内存耗尽，
+    不是单段音频本身的问题；反复重试只会让每个片段各失败一次。
+    """
+    if isinstance(exc, AnalysisWorkerMemoryPressure):
+        return True
+    text = f'{type(exc).__name__}: {exc}'.lower()
+    return any(k in text for k in (
+        'memoryerror', 'out of memory', 'openblas',
+        'llvm error', 'unable to allocate',
+        'memory allocation still failed', 'commit'))
+
 # Keep the plugin worker responsive while the host finishes its startup handshake.
 # Optional installer/model preparation begins only after the lifecycle hook has returned.
 ENVIRONMENT_START_DELAY_SECONDS = 6.0
@@ -312,6 +404,10 @@ class MusicPerceptionPlugin(CommentaryMixin, NekoPluginBase):
         # Disabling listening terminates them without touching N.E.K.O itself.
         self._analysis_children_lock = threading.Lock()
         self._analysis_children = set()
+        # 内存不足时对音乐分析的指数退避状态；到期后自动恢复，不刷屏报错。
+        self._analysis_backoff_until = 0.0
+        self._analysis_backoff_count = 0
+        self._analysis_backoff_last_log = 0.0
         # One ASR worker at a time (including activation/preflight). Per-model
         # preference is separate from the temporary effective resource choice.
         self._asr_residency_lock = threading.RLock()
@@ -498,7 +594,7 @@ class MusicPerceptionPlugin(CommentaryMixin, NekoPluginBase):
         self._vision_review_task = None
         self._vision_review_last = {}
         self._vision_review_busy = False
-        self._app_classifier = HostAppClassifier()
+        self._app_classifier = HostAppClassifier(models=lambda: getattr(self.ctx, 'models', None))
         self._private_audio_bus = PrivateAudioBus(lambda **kwargs: self.push_message(**kwargs))
         self._app_capture_last_error = ''
         self._selected_capture_output_id = ''
@@ -572,6 +668,12 @@ class MusicPerceptionPlugin(CommentaryMixin, NekoPluginBase):
         except Exception:  # noqa: BLE001 - 桥接失败不影响监听
             self._live2d_bridge = {'ok': False}
         self.logger.info("为她所听启动就绪；%.1f 秒后后台准备音频环境", ENVIRONMENT_START_DELAY_SECONDS)
+        # familiar_policy: 写操作不给使魔（主人 2026-12-01 定）：动态入口、LLM 工具都注册完了，统一打标记
+        try:
+            from .familiar_policy import apply_to_plugin as _fp_apply
+            self._familiar_policy = _fp_apply(self, hide={'__llm_tool__music_perception_review_audio_source_label', 'automatic_audio_check', 'check_lyrics_gpu', 'fallback_verified_lyrics_model', 'get_lyrics_diagnostics', 'get_lyrics_model_catalog', 'get_selected_app_outputs', 'get_status', 'list_audio_outputs', 'live2d_bridge_status', 'review_audio_source_label', 'run_lyrics_diagnostics', 'tell_ai'}, show=())
+        except Exception as _fp_e:  # noqa: BLE001 - 规则出错不能挡住插件启动
+            self._familiar_policy = {'error': str(_fp_e)}
         return Ok({"status": "ready", "environment_status": "scheduled",
                    "listening_enabled": self._auto_consented,
                    "environment": self._environment.snapshot(), "live_status": {"status": "stopped"}})
@@ -2081,7 +2183,12 @@ class MusicPerceptionPlugin(CommentaryMixin, NekoPluginBase):
             pressure=self._resource_probe.pressured()
         return {'enabled':bool(getattr(self,'_resource_auto_enabled',True)),
                 'gpu_ram_offload_enabled':bool(getattr(self,'_resource_gpu_ram_offload',True)),
+                # A-6：physical RAM still gates GPU+RAM weight layering, but the
+                # "can we load another model" question is answered by commit
+                # headroom — surface both so the panel and acceptance runs can
+                # tell them apart instead of reading the wrong number.
                 'ram_free_mib':free_system_ram_mib(),
+                'commit_headroom_mib':commit_headroom_mib(),
                 'reserve_mib':getattr(self,'_resource_reserve_mib',2048),
                 'gpu':snap,'pressure_detected':pressure,
                 'cpu_consent':dict(getattr(self,'_resource_cpu_consent',{})),
@@ -4591,6 +4698,15 @@ class MusicPerceptionPlugin(CommentaryMixin, NekoPluginBase):
         venv,exe,vendor=singing_venv_paths(self.data_path('environment'))
         if not exe.is_file() or not vendor.is_dir():
             return Ok({'ok':False,'error':'专业歌词独立 Python 环境尚未就绪'})
+        # A-2：歌声模型比普通歌词档大得多（1.7B CPU 实测约 9.2 GiB），
+        # 加载前必须确认提交内存够用；不够就明确拒绝并保留现有模型。
+        precheck=commit_precheck(SINGING_PROFILES[quality]['id'], device)
+        if not precheck['ok']:
+            return Ok({'ok':False,'error':precheck['reason'],
+                       'memory_pressure':True,
+                       'headroom_mib':precheck['headroom_mib'],
+                       'required_mib':precheck['required_mib'],
+                       'suggestion':'改用 GPU，或选择更小的歌声档位（medium / low）。'})
         self._singing_activation_token+=1
         token=self._singing_activation_token
         self._singing_activation_state={'state':'running','quality':quality,
@@ -4835,6 +4951,9 @@ class MusicPerceptionPlugin(CommentaryMixin, NekoPluginBase):
                 not self._lyrics_stop.is_set()):
                 if not self._resource_cpu_consent.get('video',False):
                     raise LyricsWorkerError('视频显卡启动失败；CPU 内存重载尚未获得用户确认') from exc
+                # The CUDA child exited on purpose (CudaFallbackRequired) so the
+                # driver context is already returned to Windows; the retry
+                # below starts a brand-new CPU-only process.
                 self._lyrics_force_cpu_fallback=True
                 return self._transcribe_video_core(samples,cfg)
             raise
@@ -5249,6 +5368,7 @@ class MusicPerceptionPlugin(CommentaryMixin, NekoPluginBase):
                      'beat_this_checkpoint':cfg.get('beat_this_checkpoint','')},
             is_cancelled=lambda: (self._shutdown_requested or not self._auto_consented
                                   or self._background_stop.is_set()),
+            min_headroom_mib=ANALYSIS_MIN_COMMIT_HEADROOM_MIB,
             diagnostic_file=self.data_path('analysis_diagnostics.log'))
         if payload.get('analysis_error'):
             raise AnalysisWorkerError('独立 Python 辅助分析出错：' + payload['analysis_error'])
@@ -5256,6 +5376,20 @@ class MusicPerceptionPlugin(CommentaryMixin, NekoPluginBase):
         if not isinstance(report, dict):
             raise AnalysisWorkerError('独立 Python 没有返回可用的音乐事件报告')
         return report
+
+    def _enter_analysis_backoff(self) -> None:
+        """整机提交内存不足时进入指数退避，每个退避周期只记一条日志。
+
+        退避计数在分析成功时归零；连续 OOM 时退避 30s→60s→120s→300s，
+        之后保持 5 分钟一档。退避期间 ``_process_live_clip`` 直接跳过片段。
+        """
+        step = int(getattr(self, '_analysis_backoff_count', 0))
+        delay = ANALYSIS_OOM_BACKOFF_STEPS[min(step, len(ANALYSIS_OOM_BACKOFF_STEPS) - 1)]
+        self._analysis_backoff_until = time.monotonic() + delay
+        self._analysis_backoff_count = step + 1
+        self.logger.error(
+            "系统内存不足，已暂停音乐分析 %.0f 秒（退避第 %d 次）；内存恢复后自动继续",
+            delay, step + 1)
 
     @staticmethod
     def _minimal_spectral_events(spectral, offset_s):
@@ -5291,11 +5425,19 @@ class MusicPerceptionPlugin(CommentaryMixin, NekoPluginBase):
         lyric_stop = getattr(self, '_lyrics_stop', None)
         if lyric_stop is not None:
             lyric_stop.set()
+        # A-4：停止时把待回收计时器、待命会话也一起收掉，不能让歌词进程
+        # 只靠「下一次请求」才退出。
+        cancel = getattr(self, '_cancel_lyrics_retire_reap', None)
+        if callable(cancel):
+            cancel()
         # Stop ASR and free its memory even if a model download/inference is
         # underway. The next approved music session will lazily reopen it.
         release=getattr(self,'_release_lyrics_model',None)
         if callable(release):
             release()
+        # A-4：暂停 / 停止后确认歌词子进程真的退出（terminate → kill），
+        # 不把「登记过但还活着」的进程留给下一次会话。
+        self._force_stop_registered_children()
         stem_session=getattr(self,'_stem_session',None)
         if stem_session is not None:
             stem_session.close()
@@ -5312,7 +5454,21 @@ class MusicPerceptionPlugin(CommentaryMixin, NekoPluginBase):
                 try:
                     if child.poll() is None:
                         child.terminate()
-                except OSError:
+                        try:
+                            child.wait(timeout=2)
+                        except Exception:
+                            try:
+                                child.kill()
+                            except Exception:
+                                pass
+                            try:
+                                child.wait(timeout=1)
+                            except Exception:
+                                pass
+                    if child.poll() is not None:
+                        with lock:
+                            self._analysis_children.discard(child)
+                except (OSError, ValueError, RuntimeError, AttributeError):
                     pass
         lyric_worker=getattr(self,'_lyrics_worker_thread',None)
         if lyric_worker is not None and lyric_worker.is_alive() and lyric_worker is not threading.current_thread():
@@ -5387,6 +5543,10 @@ class MusicPerceptionPlugin(CommentaryMixin, NekoPluginBase):
         if not self._clip_is_current(clip,expected_session):
             return
         cfg = getattr(self, '_live_session_config', None) or await self._settings()
+        # 内存不足退避期间整段跳过：不启动 stems / 分析子进程，也不做额外分配；
+        # 退避到期后自动恢复。轻量频谱仍由上一段已发布的内容覆盖。
+        if time.monotonic() < getattr(self, '_analysis_backoff_until', 0.0):
+            return
         try:
             # The spectrum is the main sensory input. Extract and publish it
             # BEFORE running the optional expensive music-feature analyzer.
@@ -5523,6 +5683,7 @@ class MusicPerceptionPlugin(CommentaryMixin, NekoPluginBase):
                 self._live_processed_seconds += duration
                 self._live_cache_reuses=getattr(self,'_live_cache_reuses',0)+1
                 self._live_last_error=None
+                self._analysis_backoff_count = 0  # 缓存命中即成功，退避计数归零
                 if self._ai_delivery and self._clip_is_current(clip,expected_session):
                     self._deliver_auditory_context(context,clip,end_s)
                 return
@@ -5622,6 +5783,7 @@ class MusicPerceptionPlugin(CommentaryMixin, NekoPluginBase):
                 self._live_reports_completed += 1
                 self._live_processed_seconds += duration
                 self._live_last_error = None
+                self._analysis_backoff_count = 0  # 分析成功，退避计数归零
                 self._cache_key_path().unlink(missing_ok=True)
             # Passive, invisible, coalesced context. Never force a model turn,
             # never render analysis JSON in chat; the character decides what
@@ -5636,7 +5798,11 @@ class MusicPerceptionPlugin(CommentaryMixin, NekoPluginBase):
             return
         except Exception as exc:
             self._live_last_error = f"{type(exc).__name__}: {str(exc)[:250]}"
-            self.logger.exception("实时音乐片段分析失败")
+            if _is_oom_error(exc):
+                # 整机提交内存耗尽：进入指数退避，而不是每个片段刷一次 traceback。
+                self._enter_analysis_backoff()
+            else:
+                self.logger.exception("实时音乐片段分析失败")
             # Do not revert to dumping a numeric-only matrix. A lightweight
             # percussive event timeline is possible even when main analyzer
             # fails; exclude any unverified downbeat/melody claim.
@@ -8231,12 +8397,134 @@ class MusicPerceptionPlugin(CommentaryMixin, NekoPluginBase):
             except Exception:
                 pass
 
+    def _lyrics_retire_grace_s(self) -> float:
+        return float(getattr(self, '_lyrics_retire_grace_seconds',
+                              LYRICS_RETIRE_GRACE_SECONDS))
+
+    def _schedule_lyrics_retire_reap(self) -> None:
+        """定时回收被替换下来的歌词进程，不依赖下一次识别请求。
+
+        A-4：以前只有队列空闲或下一次任务结束时才 ``_reap_retired...``，
+        如果切换后一直没歌，旧 worker（Whisper small 约 2.4 GB，Qwen 档
+        更大）会一直挂着。这里在切换成功后排一个计时器，到点无条件收割。
+        """
+        grace = self._lyrics_retire_grace_s()
+        timer = getattr(self, '_lyrics_retire_timer', None)
+        if timer is not None:
+            try:
+                timer.cancel()
+            except Exception:
+                pass
+
+        def reap():
+            try:
+                self._reap_retired_lyrics_sessions()
+            finally:
+                with self._lyrics_switch_lock:
+                    if getattr(self, '_lyrics_retire_timer', None) is timer:
+                        self._lyrics_retire_timer = None
+
+        timer = threading.Timer(max(0.0, grace), reap)
+        timer.daemon = True
+        timer.name = 'neko-lyrics-retire-reaper'
+        self._lyrics_retire_timer = timer
+        timer.start()
+
+    def _cancel_lyrics_retire_reap(self) -> None:
+        timer = getattr(self, '_lyrics_retire_timer', None)
+        if timer is not None:
+            try:
+                timer.cancel()
+            except Exception:
+                pass
+            self._lyrics_retire_timer = None
+
+    def _force_stop_registered_children(self, *, timeout: float = 3.0) -> list:
+        """terminate → 等待 → kill，确认所有登记的子进程退出。
+
+        登记表同时包含分析子进程和歌词/歌声子进程（两个 bridge 都用
+        ``_analysis_children`` 跟踪）。返回仍然存活的 PID 列表。
+        """
+        lock = getattr(self, '_analysis_children_lock', None)
+        if lock is None:
+            return []
+        with lock:
+            children = list(getattr(self, '_analysis_children', ()))
+        lingering = []
+        for child in children:
+            try:
+                if child.poll() is None:
+                    child.terminate()
+                    try:
+                        child.wait(timeout=timeout)
+                    except Exception:
+                        try:
+                            child.kill()
+                            child.wait(timeout=1)
+                        except Exception:
+                            pass
+                if child.poll() is None:
+                    lingering.append(getattr(child, 'pid', None))
+                else:
+                    with lock:
+                        self._analysis_children.discard(child)
+            except (OSError, ValueError, RuntimeError, AttributeError):
+                lingering.append(getattr(child, 'pid', None))
+        return lingering
+
+    def _enforce_lyrics_session_cap(self) -> list:
+        """歌词进程硬上限：当前 + 待命 + 待回收 ≤ LYRICS_MAX_LIVE_SESSIONS。
+
+        返回被强制关闭的会话列表，供日志/测试核对。
+        """
+        capped = []
+        with self._lyrics_switch_lock:
+            # 待命（预热中）的排在最前面牺牲：它还没有对外服务。
+            pending = self._lyrics_preparing_session
+            retired = list(getattr(self, '_lyrics_retired_sessions', []) or [])
+            live = 1 if getattr(self, '_lyrics_session', None) is not None else 0
+            live += 1 if pending is not None else 0
+            live += len(retired)
+            excess = live - LYRICS_MAX_LIVE_SESSIONS
+            if excess <= 0:
+                return capped
+            while excess > 0 and retired:
+                capped.append(retired.pop(0))
+                excess -= 1
+            if excess > 0 and pending is not None:
+                self._lyrics_preparing_session = None
+                capped.append(pending)
+            self._lyrics_retired_sessions = retired
+        for item in capped:
+            try:
+                item.close()
+            except Exception:
+                pass
+        return capped
+
     def _begin_lyrics_switch(self, *, quality: str, device: str):
         """Keep the current model serving until a private standby passes warmup.
 
         Downloads & GPU checks happen outside the SDK loop. Failure never
         overwrites the saved, working settings or cancels WASAPI capture.
         """
+        # A-2：先看提交内存余量。拒绝只影响这次切换，旧模型继续服务；
+        # 它**不是** OOM，所以不得触发音乐分析的指数退避（否则一次歌词
+        # 加载失败会让片段分析连带停 5 分钟）。用独立状态文本告知用户。
+        check = commit_precheck(QUALITY_MODEL.get(quality), device)
+        if not check['ok']:
+            with self._lyrics_switch_lock:
+                self._lyrics_switch_state = {
+                    'status': 'insufficient_memory', 'quality': quality,
+                    'device': device, 'message': check['reason'],
+                    'headroom_mib': check['headroom_mib'],
+                    'required_mib': check['required_mib']}
+            return {'ok': False, 'switch_status': 'insufficient_memory',
+                    'quality': quality, 'model': QUALITY_MODEL.get(quality),
+                    'device': device, 'error': check['reason'],
+                    'headroom_mib': check['headroom_mib'],
+                    'required_mib': check['required_mib'],
+                    'note': '旧模型继续识别；这不是内存错误，片段分析不会暂停。'}
         with self._lyrics_switch_lock:
             self._lyrics_switch_token+=1
             token=self._lyrics_switch_token
@@ -8363,6 +8651,10 @@ class MusicPerceptionPlugin(CommentaryMixin, NekoPluginBase):
                     # only the lyrics worker safely retires it after that call.
                     if old is not None and old is not prepared:
                         self._lyrics_retired_sessions.append(old)
+                        # A-4：即使切换后再也没有识别请求，也要在宽限期后回收。
+                        self._schedule_lyrics_retire_reap()
+                    # A-4：硬上限，多出来的（先牺牲预热中的待命）立即关闭。
+                    self._enforce_lyrics_session_cap()
                     self._lyrics_switch_state={'status':'ready','quality':quality,
                                                'device':device,'message':'新模型已预热，切换完成'}
                     if previous_quality!=quality and self._auto_consented and self._ai_delivery:
@@ -8859,11 +9151,55 @@ class MusicPerceptionPlugin(CommentaryMixin, NekoPluginBase):
                 result = await asyncio.to_thread(self._try_cached, key)
                 cache_hit = result is not None
                 if result is None:
-                    result = await asyncio.to_thread(
-                        analyze_audio, audio_path, segment_seconds=cfg["segment_seconds"],
-                        max_seconds=cfg["max_seconds"], emotion_mode=cfg["emotion_mode"],
-                        emotion_models_dir=cfg["emotion_models_dir"],
-                        beat_this_checkpoint=cfg.get("beat_this_checkpoint", ""))
+                    # A-5：整曲分析优先走限线程的独立进程。宿主内直接调用
+                    # engine.analyze_audio 实测峰值 1891 MiB（32 核 OpenBLAS
+                    # 无上限），与实时分析进程是同一个失效机制；隔离后
+                    # 实测 380 MiB。只有在隔离环境不可用时才退回宿主内，
+                    # 且必须先过提交余量预检（审核给的两个选项之二）。
+                    env = getattr(self, '_environment', None)
+                    isolated = env is not None and env.snapshot().get('ready', False)
+                    options = {'path': str(audio_path),
+                               'segment_seconds': cfg["segment_seconds"],
+                               'max_seconds': cfg["max_seconds"],
+                               'emotion_mode': cfg["emotion_mode"],
+                               'emotion_models_dir': cfg["emotion_models_dir"],
+                               'beat_this_checkpoint': cfg.get("beat_this_checkpoint", "")}
+                    result = None
+                    isolated_error = None
+                    if isolated:
+                        try:
+                            python_exe, vendor = env.worker_runtime()
+                            result = await asyncio.to_thread(
+                                analyze_song_isolated, audio_path,
+                                python_exe=python_exe, vendor=vendor,
+                                plugin_dir=Path(__file__).resolve().parent,
+                                options=options,
+                                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+                        except (RuntimeError, OSError) as exc:
+                            # A sandbox/CI environment can lack the audio wheels;
+                            # keep the feature usable but never silently fall back
+                            # without the commit-memory precheck below.
+                            isolated_error = exc
+                            self.logger.warning(
+                                '整曲隔离分析不可用，退回宿主内路径：%s', str(exc)[:200])
+                    if result is None:
+                        ok, headroom, reason = can_load_more(
+                            SONG_ANALYSIS_MIN_COMMIT_MIB, margin_mib=0)
+                        if not ok:
+                            raise AudioAnalysisError(
+                                '整曲分析需要较多内存，' + reason
+                                + '；请关闭其他程序后重试')
+                        result = await asyncio.to_thread(
+                            analyze_audio, audio_path,
+                            segment_seconds=cfg["segment_seconds"],
+                            max_seconds=cfg["max_seconds"],
+                            emotion_mode=cfg["emotion_mode"],
+                            emotion_models_dir=cfg["emotion_models_dir"],
+                            beat_this_checkpoint=cfg.get("beat_this_checkpoint", ""))
+                    if isolated_error is not None:
+                        result.setdefault('analysis_warnings', []).append(
+                            '整曲分析在宿主内完成（隔离进程不可用）：'
+                            + type(isolated_error).__name__)
                     # Offline file t=0 is an honest lyric time anchor.
                     # Live loopback does NOT have equivalent metadata yet.
                     roots,_settings=await self._roots()
@@ -9021,7 +9357,7 @@ class MusicPerceptionPlugin(CommentaryMixin, NekoPluginBase):
     # 和 templates/index.html 里实际那一行保持一致；版本号走主程序的 static_asset_version，
     # 这样主程序更新时会自动失效缓存，也不会因为标记对不上被重复插入一次。
     _BRIDGE_TAG = ('<script src="/static/live2d/music-groove-bridge.js'
-                   '?v={{ static_asset_version }}-lips4-g84"></script>')
+                   '?v={{ static_asset_version }}-lips4-g85"></script>')
 
     def _app_bin_dir(self) -> Path | None:
         """Locate the running app's resources/bin (templates + static live there)."""
@@ -9080,7 +9416,7 @@ class MusicPerceptionPlugin(CommentaryMixin, NekoPluginBase):
         try:
             _shutil.copy2(src, target)
             copied.append(str(target))
-            for name in ('live2d_adapt.js', 'param_adapter.js', 'music_groove.js', 'music_visemes.js'):
+            for name in ('live2d_adapt.js', 'param_adapter.js', 'music_groove.js', 'music_visemes.js', 'neko_alive.js'):
                 module_src = plugin_live2d / name
                 if module_src.is_file():
                     module_dst = bin_dir / 'static' / 'live2d' / name
@@ -9157,7 +9493,8 @@ class MusicPerceptionPlugin(CommentaryMixin, NekoPluginBase):
         except OSError as exc:
             return Ok({"ok": False, "error": f"还原 index.html 失败：{exc}"})
         removed = []
-        for name in ('music-groove-bridge.js', 'live2d_adapt.js', 'param_adapter.js', 'music_groove.js', 'music_visemes.js'):
+        for name in ('music-groove-bridge.js', 'live2d_adapt.js', 'param_adapter.js', 'music_groove.js', 'music_visemes.js',
+                     'neko_alive.js'):
             path = bin_dir / 'static' / 'live2d' / name
             try:
                 if path.exists():
@@ -10361,3 +10698,11 @@ class MusicPerceptionPlugin(CommentaryMixin, NekoPluginBase):
             self.logger.warning('record_playback failed: %s', type(exc).__name__)
             return Ok({'ok': False, 'error': f'{type(exc).__name__}: {exc}',
                        'diagnostics': str(diagnostics)})
+
+
+# familiar_policy: 写操作不给使魔：主程序扫描元数据时只 import、不跑 startup，静态入口在这里先标好
+try:
+    from .familiar_policy import stamp_class as _fp_stamp
+    _fp_stamp(MusicPerceptionPlugin, hide={'__llm_tool__music_perception_review_audio_source_label', 'automatic_audio_check', 'check_lyrics_gpu', 'fallback_verified_lyrics_model', 'get_lyrics_diagnostics', 'get_lyrics_model_catalog', 'get_selected_app_outputs', 'get_status', 'list_audio_outputs', 'live2d_bridge_status', 'review_audio_source_label', 'run_lyrics_diagnostics', 'tell_ai'}, show=())
+except Exception:  # noqa: BLE001
+    pass

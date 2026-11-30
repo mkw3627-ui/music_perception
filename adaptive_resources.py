@@ -26,21 +26,14 @@ def free_system_ram_mib():
 
     Windows GlobalMemoryStatusEx is read-only. If unavailable, *do not*
     guess that a GPU+RAM split is safe. Never count swap/pagefile as RAM.
+
+    A-6：这只是「物理内存」视图，用来决定 GPU+RAM 权重分层是否可行；
+    **不要**用它判断「还能不能再加载一个模型」——那种情况要看提交内存
+    余量，用 :func:`can_load_more` / ``analysis_bridge.commit_headroom_mib``。
     """
     try:
         if os.name == 'nt':
-            from ctypes import wintypes
-            class MEMORYSTATUSEX(ctypes.Structure):
-                _fields_=[('dwLength',wintypes.DWORD),('dwMemoryLoad',wintypes.DWORD),
-                    ('ullTotalPhys',ctypes.c_ulonglong),('ullAvailPhys',ctypes.c_ulonglong),
-                    ('ullTotalPageFile',ctypes.c_ulonglong),('ullAvailPageFile',ctypes.c_ulonglong),
-                    ('ullTotalVirtual',ctypes.c_ulonglong),('ullAvailVirtual',ctypes.c_ulonglong),
-                    ('ullAvailExtendedVirtual',ctypes.c_ulonglong)]
-            info=MEMORYSTATUSEX()
-            info.dwLength=ctypes.sizeof(info)
-            if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(info)):
-                return None
-            return int(info.ullAvailPhys//1048576)
+            return int(_memory_status()['ullAvailPhys'] // 1048576)
         # POSIX only for local tests/developer preview, not Windows behavior.
         if Path('/proc/meminfo').is_file():
             for line in Path('/proc/meminfo').read_text('ascii').splitlines():
@@ -49,6 +42,32 @@ def free_system_ram_mib():
     except (OSError,ValueError,AttributeError,TypeError):
         pass
     return None
+
+
+_MEMORY_STATUS_STRUCT = None
+
+
+def _memory_status() -> dict:
+    """Read GlobalMemoryStatusEx once per call; shared by RAM and commit probes."""
+    global _MEMORY_STATUS_STRUCT
+    if os.name != 'nt':
+        raise OSError('GlobalMemoryStatusEx is Windows-only')
+    if _MEMORY_STATUS_STRUCT is None:
+        from ctypes import wintypes
+
+        class MEMORYSTATUSEX(ctypes.Structure):
+            _fields_ = [
+                ('dwLength', wintypes.DWORD), ('dwMemoryLoad', wintypes.DWORD),
+                ('ullTotalPhys', ctypes.c_ulonglong), ('ullAvailPhys', ctypes.c_ulonglong),
+                ('ullTotalPageFile', ctypes.c_ulonglong), ('ullAvailPageFile', ctypes.c_ulonglong),
+                ('ullTotalVirtual', ctypes.c_ulonglong), ('ullAvailVirtual', ctypes.c_ulonglong),
+                ('ullAvailExtendedVirtual', ctypes.c_ulonglong)]
+        _MEMORY_STATUS_STRUCT = MEMORYSTATUSEX
+    info = _MEMORY_STATUS_STRUCT()
+    info.dwLength = ctypes.sizeof(info)
+    if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(info)):
+        raise OSError('GlobalMemoryStatusEx failed')
+    return {name: int(getattr(info, name)) for name, _ in info._fields_}
 
 
 def gpu_memory(timeout=2.0, runner=None, executable=None):
@@ -165,3 +184,107 @@ class PressureTracker:
         # Do not auto-upgrade during the first 60 seconds after low-VRAM alert.
         return self.low_hits >= 2 or (self.last_pressure > 0 and
                                      now - self.last_pressure < 60.)
+
+
+# ---------------------------------------------------------------------------
+# A-5 / A-6：整曲分析隔离 + 统一的「还能不能再加载」判断口径
+# ---------------------------------------------------------------------------
+
+#: 整曲分析子进程启动前要求的最小提交余量。整曲分析用的是同一套
+#: librosa/OpenBLAS 栈，限线程后实测峰值约 235 MiB，这里留足安全边界。
+SONG_ANALYSIS_MIN_COMMIT_MIB = 1024
+
+
+def commit_headroom_mib_compat():
+    """提交内存余量；实现留在 analysis_bridge，这里只做转发。
+
+    审核要求不要各写一份。``analysis_bridge`` 已经实现了
+    ``commit_headroom_mib()``（读 ``GlobalMemoryStatusEx.ullAvailPageFile``），
+    本模块不重复实现，导入失败时返回 ``None``（表示无法测量）。
+    """
+    try:
+        from .analysis_bridge import commit_headroom_mib
+    except ImportError:  # 单独执行本模块（无包上下文）时
+        try:
+            from analysis_bridge import commit_headroom_mib  # type: ignore
+        except ImportError:
+            return None
+    return commit_headroom_mib()
+
+
+def can_load_more(mib_needed: int, *, margin_mib: int = 1024):
+    """统一的「还能不能再加载」判断：看提交余量，不看物理内存。
+
+    返回 ``(ok, headroom_mib, reason)``。``headroom_mib`` 为 ``None`` 表示
+    探针不可用，此时按「可以加载」处理并在 reason 里说明，不凭空禁止。
+    """
+    needed = max(0, int(mib_needed)) + max(0, int(margin_mib))
+    headroom = commit_headroom_mib_compat()
+    if headroom is None:
+        return True, None, '无法读取提交内存余量，按可用继续'
+    if headroom >= needed:
+        return True, headroom, ''
+    return False, headroom, (
+        f'提交内存余量不足：需要约 {needed} MiB，当前只有 {headroom} MiB')
+
+
+def analyze_song_isolated(path, *, python_exe, vendor, plugin_dir, options,
+                          timeout=900, creationflags=0):
+    """在限线程的独立进程里做整曲分析，返回 engine 的 report 字典。
+
+    宿主进程内调用 ``engine.analyze_audio`` 实测峰值 1881 MiB（无线程上限），
+    与分析子进程是同一个失效机制。这里复用它已经限线程的解释器。
+    """
+    import subprocess
+    env = _isolated_env()
+    worker = str(Path(plugin_dir) / 'song_worker.py')
+    if not Path(worker).is_file():
+        raise RuntimeError('整曲分析入口 song_worker.py 不存在')
+    argv = [str(python_exe), '-I', '-S', worker, str(vendor), str(plugin_dir),
+            _json_dumps(options)]
+    try:
+        proc = subprocess.run(argv, capture_output=True, timeout=timeout,
+                              env=env, creationflags=creationflags)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f'整曲分析超过 {timeout} 秒，已终止') from exc
+    except OSError as exc:
+        raise RuntimeError('无法启动独立整曲分析进程') from exc
+    if proc.returncode:
+        detail = proc.stderr.decode('utf-8', 'replace').strip().splitlines()
+        tail = detail[-1] if detail else ''
+        stage = [line.partition(':')[2].strip() for line in detail if line.startswith('SONG_STAGE:')]
+        where = stage[-1] if stage else 'unknown'
+        raise RuntimeError(f'整曲分析失败（最后阶段={where}）：{tail[:400]}')
+    try:
+        payload = _json_loads(proc.stdout.decode('utf-8'))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise RuntimeError('整曲分析返回的 JSON 无效') from exc
+    report = payload.get('report') if isinstance(payload, dict) else None
+    if not isinstance(report, dict):
+        raise RuntimeError('整曲分析没有返回可用结果')
+    return report
+
+
+def _isolated_env():
+    import os
+    env = os.environ.copy()
+    for key in ('PYTHONPATH', 'PYTHONHOME', 'PYTHONSTARTUP', 'PYTHONEXECUTABLE',
+                'VIRTUAL_ENV', 'CONDA_PREFIX'):
+        env.pop(key, None)
+    env['PYTHONUTF8'] = '1'
+    # Same limits analysis_bridge applies: each BLAS thread reserves its own
+    # scratch buffers, which is what made a 20 s clip cost 1725 MiB.
+    for key in ('OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS',
+                'NUMBA_NUM_THREADS'):
+        env[key] = '1'
+    return env
+
+
+def _json_dumps(obj):
+    import json
+    return json.dumps(obj, ensure_ascii=False, separators=(',', ':'))
+
+
+def _json_loads(text):
+    import json
+    return json.loads(text)

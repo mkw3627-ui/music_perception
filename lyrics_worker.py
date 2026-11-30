@@ -50,8 +50,13 @@ def _persistent_main(vendor, model_dir, model_name):
             import numpy as np
             if model_name.startswith('sing-'):
                 from music_perception.singing_backend import prepare_singing_model, transcribe_singing_candidate
+                CudaFallbackRequired = None
             else:
-                from music_perception.lyrics_backend import prepare_singing_model, transcribe_singing_candidate
+                from music_perception.lyrics_backend import (
+                    CudaFallbackRequired,
+                    prepare_singing_model,
+                    transcribe_singing_candidate,
+                )
             from music_perception.lyrics_model_store import LyricsModelDownloadError
     except Exception as exc:
         publish_stage(status_file, 'failed', model=model_name, error_type=type(exc).__name__)
@@ -140,13 +145,27 @@ def _persistent_main(vendor, model_dir, model_name):
                 return 2
             pcm = np.frombuffer(body, dtype='<f4')
             with contextlib.redirect_stdout(sys.stderr):
-                lyrics = transcribe_singing_candidate(pcm, **_supported(
-                    transcribe_params, dict(
-                    model_dir=model_dir, model_name=model_name,
-                    model_cache=model_cache, device_policy=device, cpu_threads=threads,
-                    allow_public_mirror=allow_mirror, language_hint=language_hint,
-                    placement=placement, gpu_budget_mib=gpu_budget,
-                    cpu_budget_mib=cpu_budget, stage_hook=mark)))
+                try:
+                    lyrics = transcribe_singing_candidate(pcm, **_supported(
+                        transcribe_params, dict(
+                        model_dir=model_dir, model_name=model_name,
+                        model_cache=model_cache, device_policy=device, cpu_threads=threads,
+                        allow_public_mirror=allow_mirror, language_hint=language_hint,
+                        placement=placement, gpu_budget_mib=gpu_budget,
+                        cpu_budget_mib=cpu_budget, stage_hook=mark)))
+                except CudaFallbackRequired as exc:
+                    # The CUDA driver context is process-wide and cannot be
+                    # reclaimed here, so the host must start a fresh CPU-only
+                    # child. Answer first, then exit so the whole CUDA-related
+                    # commit is returned to Windows.
+                    publish_stage(status_file, 'failed', job=request_id,
+                                  kind=operation, model=model_name,
+                                  requested_device=device,
+                                  error_type='CudaFallbackRequired')
+                    _reply({'version': 2, 'id': request_id,
+                            'code': 'cuda_fallback_restart_worker',
+                            'error': str(exc)[:240]})
+                    return 0
             actual_device = lyrics.get('device')
             mark('completed')
             _reply({'version': 2, 'id': request_id, 'lyrics': lyrics})

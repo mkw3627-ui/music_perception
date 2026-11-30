@@ -74,7 +74,11 @@ def test_browser_window_filter_excludes_hidden_and_minimized():
         import pytest
         pytest.skip('browser_history_insights installation copy not present in this layout')
     text = browser.read_text(encoding='utf8')
-    body = text.split('if not window_ref:', 1)[1].split('timeline, app, video_n', 1)[0]
+    # 为她所控后来把挑窗口的逻辑抽成了 _pick_glance_window；旧版还写在 glance 入口里
+    if 'def _pick_glance_window' in text:
+        body = text.split('def _pick_glance_window', 1)[1].split('\ndef ', 1)[0]
+    else:
+        body = text.split('if not window_ref:', 1)[1].split('timeline, app, video_n', 1)[0]
     assert 'not w.get("minimized")' in body
     assert 'display_state' in body
     assert 'capture_available' in body

@@ -133,6 +133,14 @@ class TwoStemMDX:
             options.intra_op_num_threads = 2
             options.inter_op_num_threads = 1
             options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            # ONNX Runtime's CPU arena keeps every intermediate MDX tensor and
+            # only ever grows: measured on the real model (UVR-MDX-NET-Inst_HQ_3)
+            # a single 20 s separation pushes resident commit to 4407 MiB and it
+            # stays there for the rest of the session. Disabling it brought the
+            # same workload to 174 MiB resident / 1493 MiB peak. The arena is a
+            # pure caching layer — it changes no arithmetic — so output is
+            # identical and only the allocation strategy changes.
+            options.enable_cpu_mem_arena = False
             # Only the explicit GPU self-check profiles operators. Never write
             # any capture content or a profiling trace during normal listening.
             if profile_dir is not None:
